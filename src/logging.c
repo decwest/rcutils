@@ -44,7 +44,6 @@
 #include "rcutils/find.h"
 #include "rcutils/format_string.h"
 #include "rcutils/logging.h"
-#include "rcutils/qsort.h"
 #include "rcutils/snprintf.h"
 #include "rcutils/strdup.h"
 #include "rcutils/strerror.h"
@@ -99,35 +98,23 @@ static rcutils_allocator_t g_rcutils_logging_allocator;
 static rcutils_logging_output_handler_t g_rcutils_logging_output_handler = NULL;
 static rcutils_hash_map_t g_rcutils_logging_severities_map;
 
-// A separate registry: setting a severity does not imply that a logger was created.
-static rcutils_hash_map_t g_rcutils_logging_logger_names;
+// The registry holds the names of the loggers created in this process,
+// sorted in lexicographical order and without duplicates.
+// It is separate from the severities map, because setting the severity of a name
+// does not create a logger.
+// It lasts for the lifetime of the process and has its own lock, so it does not
+// depend on the initialization of the logging system and is not cleared by
+// rcutils_logging_shutdown().
+// For the same reason, it uses the default allocator instead of the logging
+// allocator, which may change between initializations.
+// It is not a rcutils_hash_map_t, because inserting into one may initialize the
+// logging system.
+static rcutils_string_array_t g_rcutils_logging_registry;
 #ifdef _WIN32
-static SRWLOCK g_rcutils_logging_registry_mutex = SRWLOCK_INIT;
+static SRWLOCK g_rcutils_logging_registry_lock = SRWLOCK_INIT;
 #else
-static pthread_mutex_t g_rcutils_logging_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_rcutils_logging_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
-
-static rcutils_ret_t lock_logger_registry(void)
-{
-#ifdef _WIN32
-  AcquireSRWLockExclusive(&g_rcutils_logging_registry_mutex);
-#else
-  if (pthread_mutex_lock(&g_rcutils_logging_registry_mutex) != 0) {
-    RCUTILS_SET_ERROR_MSG("Failed to lock logger registry");
-    return RCUTILS_RET_ERROR;
-  }
-#endif
-  return RCUTILS_RET_OK;
-}
-
-static void unlock_logger_registry(void)
-{
-#ifdef _WIN32
-  ReleaseSRWLockExclusive(&g_rcutils_logging_registry_mutex);
-#else
-  (void)pthread_mutex_unlock(&g_rcutils_logging_registry_mutex);
-#endif
-}
 
 // If this is false, attempts to use the severities map will be skipped.
 // This can happen if allocation of the map fails at initialization.
@@ -861,39 +848,13 @@ rcutils_ret_t rcutils_logging_initialize_with_allocator(rcutils_allocator_t allo
   return RCUTILS_RET_OK;
 }
 
-static rcutils_ret_t clear_logger_registry(void)
-{
-  rcutils_ret_t ret = lock_logger_registry();
-  if (ret != RCUTILS_RET_OK) {
-    return ret;
-  }
-  if (g_rcutils_logging_logger_names.impl != NULL) {
-    char * name = NULL;
-    bool registered;
-    while ((ret = rcutils_hash_map_get_next_key_and_data(
-          &g_rcutils_logging_logger_names, NULL, &name, &registered)) == RCUTILS_RET_OK)
-    {
-      ret = rcutils_hash_map_unset(&g_rcutils_logging_logger_names, &name);
-      if (ret != RCUTILS_RET_OK) {
-        break;
-      }
-      g_rcutils_logging_allocator.deallocate(name, g_rcutils_logging_allocator.state);
-    }
-    if (ret == RCUTILS_RET_HASH_MAP_NO_MORE_ENTRIES) {
-      ret = rcutils_hash_map_fini(&g_rcutils_logging_logger_names);
-    }
-  }
-  unlock_logger_registry();
-  return ret;
-}
-
 rcutils_ret_t rcutils_logging_shutdown(void)
 {
   if (!g_rcutils_logging_initialized) {
     return RCUTILS_RET_OK;
   }
 
-  rcutils_ret_t ret = clear_logger_registry();
+  rcutils_ret_t ret = RCUTILS_RET_OK;
   if (g_rcutils_logging_severities_map_valid) {
     // Iterate over the map, getting every key so we can free it
     char * key = NULL;
@@ -935,55 +896,137 @@ rcutils_ret_t rcutils_logging_shutdown(void)
   return ret;
 }
 
+static rcutils_ret_t lock_logger_registry(void)
+{
+#ifdef _WIN32
+  AcquireSRWLockExclusive(&g_rcutils_logging_registry_lock);
+#else
+  if (pthread_mutex_lock(&g_rcutils_logging_registry_lock) != 0) {
+    RCUTILS_SET_ERROR_MSG("failed to lock the logger registry");
+    return RCUTILS_RET_ERROR;
+  }
+#endif
+  return RCUTILS_RET_OK;
+}
+
+static void unlock_logger_registry(void)
+{
+#ifdef _WIN32
+  ReleaseSRWLockExclusive(&g_rcutils_logging_registry_lock);
+#else
+  (void)pthread_mutex_unlock(&g_rcutils_logging_registry_lock);
+#endif
+}
+
+// Get the index of the first registered name that is not less than name,
+// which is where name is, or where it belongs if it is not registered.
+// The caller must hold the registry lock.
+static size_t find_registered_name_locked(const char * name)
+{
+  size_t low = 0;
+  size_t high = g_rcutils_logging_registry.size;
+  while (low < high) {
+    const size_t middle = low + (high - low) / 2;
+    if (strcmp(g_rcutils_logging_registry.data[middle], name) < 0) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low;
+}
+
+// The caller must hold the registry lock.
+static rcutils_ret_t register_logger_locked(const char * name)
+{
+  rcutils_string_array_t * registry = &g_rcutils_logging_registry;
+  const size_t index = find_registered_name_locked(name);
+  if (index < registry->size && strcmp(registry->data[index], name) == 0) {
+    return RCUTILS_RET_OK;
+  }
+
+  if (!rcutils_allocator_is_valid(&registry->allocator)) {
+    // The registry starts zero initialized, without an allocator.
+    registry->allocator = rcutils_get_default_allocator();
+  }
+  char * copy = rcutils_strdup(name, registry->allocator);
+  if (NULL == copy) {
+    RCUTILS_SET_ERROR_MSG("failed to allocate the logger name");
+    return RCUTILS_RET_BAD_ALLOC;
+  }
+  rcutils_ret_t ret = rcutils_string_array_resize(registry, registry->size + 1);
+  if (ret != RCUTILS_RET_OK) {
+    registry->allocator.deallocate(copy, registry->allocator.state);
+    return ret;
+  }
+  // Move the names after index up by one to keep the registry sorted.
+  memmove(
+    &registry->data[index + 1], &registry->data[index],
+    (registry->size - 1 - index) * sizeof(char *));
+  registry->data[index] = copy;
+  return RCUTILS_RET_OK;
+}
+
 rcutils_ret_t rcutils_logging_register_logger(const char * name)
 {
   RCUTILS_CHECK_ARGUMENT_FOR_NULL(name, RCUTILS_RET_INVALID_ARGUMENT);
-  if (name[0] == '\0') {
+  if ('\0' == name[0]) {
+    // The default logger is always registered, so it needs no entry.
     return RCUTILS_RET_OK;
   }
+
   rcutils_ret_t ret = lock_logger_registry();
   if (ret != RCUTILS_RET_OK) {
     return ret;
   }
-  ret = rcutils_logging_initialize();
-  if (ret != RCUTILS_RET_OK) {
-    goto done;
-  }
-  if (g_rcutils_logging_logger_names.impl == NULL) {
-    ret = rcutils_hash_map_init(
-      &g_rcutils_logging_logger_names, 2, sizeof(char *), sizeof(bool),
-      rcutils_hash_map_string_hash_func, rcutils_hash_map_string_cmp_func,
-      &g_rcutils_logging_allocator);
-    if (ret != RCUTILS_RET_OK) {
-      goto done;
-    }
-  }
-  if (!rcutils_hash_map_key_exists(&g_rcutils_logging_logger_names, &name)) {
-    char * copy = rcutils_strdup(name, g_rcutils_logging_allocator);
-    if (copy == NULL) {
-      RCUTILS_SET_ERROR_MSG("Failed to allocate logger name");
-      ret = RCUTILS_RET_BAD_ALLOC;
-      goto done;
-    }
-    const bool registered = true;
-    ret = rcutils_hash_map_set(&g_rcutils_logging_logger_names, &copy, &registered);
-    if (ret != RCUTILS_RET_OK) {
-      g_rcutils_logging_allocator.deallocate(copy, g_rcutils_logging_allocator.state);
-    }
-  }
-done:
+  ret = register_logger_locked(name);
   unlock_logger_registry();
   return ret;
 }
 
-static bool logger_name_matches(const char * name, const char * base)
+// Whether name is base or one of its descendants. A NULL base matches every name.
+static bool is_in_logger_hierarchy(const char * name, const char * base)
 {
-  if (base == NULL) {
+  if (NULL == base) {
     return true;
   }
-  const size_t length = strlen(base);
-  return strncmp(name, base, length) == 0 &&
-         (name[length] == '\0' || name[length] == RCUTILS_LOGGING_SEPARATOR_CHAR);
+  const size_t base_length = strlen(base);
+  return strncmp(name, base, base_length) == 0 &&
+         ('\0' == name[base_length] || RCUTILS_LOGGING_SEPARATOR_CHAR == name[base_length]);
+}
+
+// Copy the registered names in the hierarchy of base into names, which must be
+// zero initialized. The names stay in the sorted order of the registry.
+// The caller must hold the registry lock.
+static rcutils_ret_t copy_registered_names_locked(
+  const char * base, const rcutils_allocator_t * allocator, rcutils_string_array_t * names)
+{
+  const rcutils_string_array_t * registry = &g_rcutils_logging_registry;
+  // Count the names first, so that the array is allocated once.
+  size_t count = 0;
+  for (size_t i = 0; i < registry->size; ++i) {
+    if (is_in_logger_hierarchy(registry->data[i], base)) {
+      ++count;
+    }
+  }
+
+  rcutils_ret_t ret = rcutils_string_array_init(names, count, allocator);
+  if (ret != RCUTILS_RET_OK) {
+    return ret;
+  }
+  size_t index = 0;
+  for (size_t i = 0; i < registry->size; ++i) {
+    if (!is_in_logger_hierarchy(registry->data[i], base)) {
+      continue;
+    }
+    names->data[index] = rcutils_strdup(registry->data[i], *allocator);
+    if (NULL == names->data[index]) {
+      RCUTILS_SET_ERROR_MSG("failed to copy the logger name");
+      return RCUTILS_RET_BAD_ALLOC;
+    }
+    ++index;
+  }
+  return RCUTILS_RET_OK;
 }
 
 rcutils_ret_t rcutils_logging_get_logger_names(
@@ -994,74 +1037,31 @@ rcutils_ret_t rcutils_logging_get_logger_names(
   RCUTILS_CHECK_ARGUMENT_FOR_NULL(logger_names, RCUTILS_RET_INVALID_ARGUMENT);
   RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
     &allocator, "invalid allocator", return RCUTILS_RET_INVALID_ARGUMENT);
-  if ((base_logger_name != NULL && base_logger_name[0] == '\0') ||
-    logger_names->data != NULL || logger_names->size != 0)
-  {
-    RCUTILS_SET_ERROR_MSG("Expected a nonempty base name and a zero-initialized output array");
+  if (NULL != base_logger_name && '\0' == base_logger_name[0]) {
+    RCUTILS_SET_ERROR_MSG("base_logger_name must be NULL or nonempty");
     return RCUTILS_RET_INVALID_ARGUMENT;
   }
+  if (NULL != logger_names->data || 0 != logger_names->size) {
+    RCUTILS_SET_ERROR_MSG("logger_names must be zero initialized");
+    return RCUTILS_RET_INVALID_ARGUMENT;
+  }
+
   rcutils_ret_t ret = lock_logger_registry();
   if (ret != RCUTILS_RET_OK) {
     return ret;
   }
-  rcutils_string_array_t result = rcutils_get_zero_initialized_string_array();
-  result.allocator = allocator;
-  ret = rcutils_logging_initialize();
-  if (ret != RCUTILS_RET_OK) {
-    goto done;
-  }
-  if (g_rcutils_logging_logger_names.impl != NULL) {
-    char * name = NULL;
-    bool registered;
-    size_t count = 0;
-    ret = rcutils_hash_map_get_next_key_and_data(
-      &g_rcutils_logging_logger_names, NULL, &name, &registered);
-    while (ret == RCUTILS_RET_OK) {
-      if (logger_name_matches(name, base_logger_name)) {
-        ++count;
-      }
-      ret = rcutils_hash_map_get_next_key_and_data(
-        &g_rcutils_logging_logger_names, &name, &name, &registered);
-    }
-    if (ret != RCUTILS_RET_HASH_MAP_NO_MORE_ENTRIES) {
-      goto done;
-    }
-    ret = RCUTILS_RET_OK;
-    if (count > 0) {
-      ret = rcutils_string_array_init(&result, count, &allocator);
-      if (ret != RCUTILS_RET_OK) {
-        goto done;
-      }
-      size_t index = 0;
-      ret = rcutils_hash_map_get_next_key_and_data(
-        &g_rcutils_logging_logger_names, NULL, &name, &registered);
-      while (ret == RCUTILS_RET_OK) {
-        if (logger_name_matches(name, base_logger_name)) {
-          result.data[index] = rcutils_strdup(name, allocator);
-          if (result.data[index++] == NULL) {
-            RCUTILS_SET_ERROR_MSG("Failed to copy logger name");
-            ret = RCUTILS_RET_BAD_ALLOC;
-            break;
-          }
-        }
-        ret = rcutils_hash_map_get_next_key_and_data(
-          &g_rcutils_logging_logger_names, &name, &name, &registered);
-      }
-      if (ret == RCUTILS_RET_HASH_MAP_NO_MORE_ENTRIES) {
-        ret = rcutils_qsort(
-          result.data, result.size, sizeof(char *), rcutils_string_array_sort_compare);
-      }
-    }
-  }
-done:
+  rcutils_string_array_t names = rcutils_get_zero_initialized_string_array();
+  ret = copy_registered_names_locked(base_logger_name, &allocator, &names);
   unlock_logger_registry();
-  if (ret == RCUTILS_RET_OK) {
-    *logger_names = result;
-  } else {
-    rcutils_ret_t fini_ret = rcutils_string_array_fini(&result);
+
+  if (ret != RCUTILS_RET_OK) {
+    // Keep the error that caused the failure, not one from the cleanup.
+    rcutils_ret_t fini_ret = rcutils_string_array_fini(&names);
     (void)fini_ret;
+    return ret;
   }
-  return ret;
+  *logger_names = names;
+  return RCUTILS_RET_OK;
 }
 
 rcutils_ret_t

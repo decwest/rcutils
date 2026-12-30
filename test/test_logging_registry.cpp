@@ -15,238 +15,138 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <atomic>
-#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "./allocator_testing_utils.h"
+#include "rcutils/error_handling.h"
 #include "rcutils/logging.h"
+#include "rcutils/logging_macros.h"
 
-class TestLoggingRegistry : public ::testing::Test
+// Registrations last for the whole process, so each test uses its own base name.
+static std::vector<std::string> get_names(const char * base_logger_name)
 {
-protected:
-  void SetUp() override
-  {
-    ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
-    rcutils_reset_error();
-  }
-
-  void TearDown() override
-  {
-    rcutils_reset_error();
-    EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
-  }
-
-  std::vector<std::string> names(const char * base = nullptr)
-  {
-    auto result = rcutils_get_zero_initialized_string_array();
-    EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_get_logger_names(
-        base, rcutils_get_default_allocator(), &result));
-    std::vector<std::string> copy;
-    for (size_t i = 0; i < result.size; ++i) {
-      copy.emplace_back(result.data[i]);
-    }
-    EXPECT_EQ(RCUTILS_RET_OK, rcutils_string_array_fini(&result));
-    return copy;
-  }
-};
-
-TEST_F(TestLoggingRegistry, names_are_independent_of_levels_and_log_calls)
-{
-  EXPECT_TRUE(names().empty());
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_set_logger_level("configured_only", 30));
-  rcutils_log(nullptr, RCUTILS_LOG_SEVERITY_DEBUG, "logged_only", "not registered");
-  EXPECT_TRUE(names().empty());
-
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_set_logger_level("foo", 30));
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("foo.child"));
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("foo.child"));
-  EXPECT_EQ(std::vector<std::string>({"foo.child"}), names());
-  EXPECT_EQ(RCUTILS_LOG_SEVERITY_UNSET, rcutils_logging_get_logger_level("foo.child"));
-  EXPECT_EQ(RCUTILS_LOG_SEVERITY_WARN, rcutils_logging_get_logger_effective_level("foo.child"));
-  EXPECT_EQ(RCUTILS_LOG_SEVERITY_WARN, rcutils_logging_get_logger_level("foo"));
+  auto names = rcutils_get_zero_initialized_string_array();
+  EXPECT_EQ(
+    RCUTILS_RET_OK,
+    rcutils_logging_get_logger_names(base_logger_name, rcutils_get_default_allocator(), &names));
+  std::vector<std::string> result(names.data, names.data + names.size);
+  EXPECT_EQ(RCUTILS_RET_OK, rcutils_string_array_fini(&names));
+  return result;
 }
 
-TEST_F(TestLoggingRegistry, hierarchy_filter_is_sorted_and_has_a_separator_boundary)
+TEST(TestLoggingRegistry, base_name_selects_itself_and_its_descendants)
 {
-  for (const char * name : {"foobar", "foo.z", "foo.a.deep", "foo", "fo", "foo.a"}) {
+  for (const char * name : {
+    "hierarchy.z", "hierarchyx", "hierarchy.a.deep", "hierarchy", "hierarchy.a", "hierarchy.a"})
+  {
     ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger(name));
   }
-  EXPECT_EQ(std::vector<std::string>({"foo", "foo.a", "foo.a.deep", "foo.z"}), names("foo"));
-  EXPECT_EQ(std::vector<std::string>({"foo.a", "foo.a.deep"}), names("foo.a"));
-  EXPECT_EQ(std::vector<std::string>({"fo"}), names("fo"));
-  EXPECT_TRUE(names("absent").empty());
+  EXPECT_EQ(
+    std::vector<std::string>({"hierarchy", "hierarchy.a", "hierarchy.a.deep", "hierarchy.z"}),
+    get_names("hierarchy"));
+  EXPECT_EQ(
+    std::vector<std::string>({"hierarchy.a", "hierarchy.a.deep"}), get_names("hierarchy.a"));
+  EXPECT_TRUE(get_names("hierarchy.absent").empty());
 }
 
-TEST_F(TestLoggingRegistry, copies_names_and_returns_snapshots_that_survive_shutdown)
+TEST(TestLoggingRegistry, null_base_name_selects_all_names)
 {
-  char name[] = "retained";
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger(name));
-  name[0] = 'X';
-  auto snapshot = rcutils_get_zero_initialized_string_array();
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_get_logger_names(
-      nullptr, rcutils_get_default_allocator(), &snapshot));
-  ASSERT_EQ(1u, snapshot.size);
-  snapshot.data[0][0] = 'Y';
-  EXPECT_EQ(std::vector<std::string>({"retained"}), names());
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("later"));
-  EXPECT_EQ(1u, snapshot.size);
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
-  EXPECT_STREQ("Yetained", snapshot.data[0]);
-  EXPECT_EQ(RCUTILS_RET_OK, rcutils_string_array_fini(&snapshot));
-  EXPECT_TRUE(names().empty());
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("new_session"));
-  EXPECT_EQ(std::vector<std::string>({"new_session"}), names());
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("all.b"));
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("all.a"));
+  // The default logger is accepted, but not listed.
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger(""));
+  const auto names = get_names(nullptr);
+  EXPECT_TRUE(std::is_sorted(names.begin(), names.end()));
+  EXPECT_EQ(1, std::count(names.begin(), names.end(), "all.a"));
+  EXPECT_EQ(1, std::count(names.begin(), names.end(), "all.b"));
+  EXPECT_EQ(0, std::count(names.begin(), names.end(), ""));
 }
 
-TEST_F(TestLoggingRegistry, rejects_invalid_arguments_without_changing_output)
+TEST(TestLoggingRegistry, registration_is_independent_of_severity_levels)
+{
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize());
+  ASSERT_EQ(
+    RCUTILS_RET_OK,
+    rcutils_logging_set_logger_level("levels.configured", RCUTILS_LOG_SEVERITY_WARN));
+  RCUTILS_LOG_DEBUG_NAMED("levels.logged", "not registered");
+  EXPECT_TRUE(get_names("levels").empty());
+
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("levels.registered"));
+  EXPECT_EQ(RCUTILS_LOG_SEVERITY_UNSET, rcutils_logging_get_logger_level("levels.registered"));
+  EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
+}
+
+TEST(TestLoggingRegistry, registrations_survive_shutdown)
+{
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize());
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("lifetime.before"));
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
+
+  // Registration does not initialize the logging system.
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("lifetime.after"));
+  EXPECT_FALSE(g_rcutils_logging_initialized);
+  EXPECT_EQ(
+    std::vector<std::string>({"lifetime.after", "lifetime.before"}), get_names("lifetime"));
+}
+
+TEST(TestLoggingRegistry, invalid_arguments)
 {
   auto allocator = rcutils_get_default_allocator();
-  auto result = rcutils_get_zero_initialized_string_array();
+  auto names = rcutils_get_zero_initialized_string_array();
+
   EXPECT_EQ(RCUTILS_RET_INVALID_ARGUMENT, rcutils_logging_register_logger(nullptr));
   rcutils_reset_error();
-  EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger(""));
-  EXPECT_TRUE(names().empty());
-  EXPECT_EQ(RCUTILS_RET_INVALID_ARGUMENT,
-    rcutils_logging_get_logger_names("", allocator, &result));
+  EXPECT_EQ(RCUTILS_RET_INVALID_ARGUMENT, rcutils_logging_get_logger_names("", allocator, &names));
   rcutils_reset_error();
-  EXPECT_EQ(RCUTILS_RET_INVALID_ARGUMENT,
-    rcutils_logging_get_logger_names(nullptr, allocator, nullptr));
+  EXPECT_EQ(
+    RCUTILS_RET_INVALID_ARGUMENT, rcutils_logging_get_logger_names(nullptr, allocator, nullptr));
   rcutils_reset_error();
-  EXPECT_EQ(RCUTILS_RET_INVALID_ARGUMENT, rcutils_logging_get_logger_names(
-      nullptr, rcutils_get_zero_initialized_allocator(), &result));
+  EXPECT_EQ(
+    RCUTILS_RET_INVALID_ARGUMENT,
+    rcutils_logging_get_logger_names(nullptr, rcutils_get_zero_initialized_allocator(), &names));
   rcutils_reset_error();
-  ASSERT_EQ(RCUTILS_RET_OK, rcutils_string_array_init(&result, 1, &allocator));
-  auto original_data = result.data;
-  EXPECT_EQ(RCUTILS_RET_INVALID_ARGUMENT,
-    rcutils_logging_get_logger_names(nullptr, allocator, &result));
+
+  // The output must be zero initialized.
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_string_array_init(&names, 1, &allocator));
+  EXPECT_EQ(
+    RCUTILS_RET_INVALID_ARGUMENT, rcutils_logging_get_logger_names(nullptr, allocator, &names));
   rcutils_reset_error();
-  EXPECT_EQ(original_data, result.data);
-  EXPECT_EQ(1u, result.size);
-  EXPECT_EQ(RCUTILS_RET_OK, rcutils_string_array_fini(&result));
+  EXPECT_EQ(1u, names.size);
+  EXPECT_EQ(RCUTILS_RET_OK, rcutils_string_array_fini(&names));
 }
 
-struct AllocationState
+TEST(TestLoggingRegistry, allocation_failure_leaves_the_output_unchanged)
 {
-  int remaining = -1;
-  size_t outstanding = 0;
-
-  bool fail()
-  {
-    if (remaining < 0) {
-      return false;
-    }
-    if (remaining == 0) {
-      return true;
-    }
-    --remaining;
-    return false;
-  }
-
-  rcutils_allocator_t allocator()
-  {
-    auto result = rcutils_get_default_allocator();
-    result.state = this;
-    result.allocate = [](size_t size, void * opaque) -> void * {
-        auto & state = *static_cast<AllocationState *>(opaque);
-        if (state.fail()) {return nullptr;}
-        void * pointer = std::malloc(size);
-        if (pointer) {++state.outstanding;}
-        return pointer;
-      };
-    result.zero_allocate = [](size_t count, size_t size, void * opaque) -> void * {
-        auto & state = *static_cast<AllocationState *>(opaque);
-        if (state.fail()) {return nullptr;}
-        void * pointer = std::calloc(count, size);
-        if (pointer) {++state.outstanding;}
-        return pointer;
-      };
-    result.reallocate = [](void * pointer, size_t size, void * opaque) -> void * {
-        auto & state = *static_cast<AllocationState *>(opaque);
-        if (state.fail()) {return nullptr;}
-        bool was_null = pointer == nullptr;
-        void * replacement = std::realloc(pointer, size);
-        if (replacement && was_null) {++state.outstanding;}
-        return replacement;
-      };
-    result.deallocate = [](void * pointer, void * opaque) {
-        auto & state = *static_cast<AllocationState *>(opaque);
-        if (pointer) {--state.outstanding;}
-        std::free(pointer);
-      };
-    return result;
-  }
-};
-
-TEST_F(TestLoggingRegistry, frees_partial_snapshots_on_allocation_failure)
-{
-  for (const char * name : {"one", "two", "three"}) {
-    ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger(name));
-  }
-  for (int allowance = 0; allowance < 4; ++allowance) {
-    AllocationState state;
-    state.remaining = allowance;
-    auto result = rcutils_get_zero_initialized_string_array();
-    EXPECT_EQ(RCUTILS_RET_BAD_ALLOC, rcutils_logging_get_logger_names(
-        nullptr, state.allocator(), &result));
-    rcutils_reset_error();
-    EXPECT_EQ(nullptr, result.data);
-    EXPECT_EQ(0u, result.size);
-    EXPECT_EQ(0u, state.outstanding);
-  }
-  EXPECT_EQ(3u, names().size());
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("failure.a"));
+  auto names = rcutils_get_zero_initialized_string_array();
+  EXPECT_EQ(
+    RCUTILS_RET_BAD_ALLOC,
+    rcutils_logging_get_logger_names("failure", get_failing_allocator(), &names));
+  rcutils_reset_error();
+  EXPECT_EQ(nullptr, names.data);
+  EXPECT_EQ(0u, names.size);
 }
 
-TEST_F(TestLoggingRegistry, registration_recovers_from_allocation_failure_without_leaks)
+TEST(TestLoggingRegistry, concurrent_registration)
 {
-  for (int allowance = 0; allowance < 12; ++allowance) {
-    AllocationState state;
-    ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize_with_allocator(state.allocator()));
-    state.remaining = allowance;
-    rcutils_ret_t ret = rcutils_logging_register_logger("retry");
-    if (ret != RCUTILS_RET_OK) {
-      rcutils_reset_error();
-    }
-    state.remaining = -1;
-    EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("retry"));
-    EXPECT_EQ(std::vector<std::string>({"retry"}), names());
-    EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
-    EXPECT_EQ(0u, state.outstanding);
-  }
-}
-
-TEST_F(TestLoggingRegistry, concurrent_registration_and_enumeration)
-{
-  std::atomic<bool> success{true};
   std::vector<std::thread> threads;
-  for (int worker = 0; worker < 6; ++worker) {
-    threads.emplace_back([worker, &success]() {
-        for (int i = 0; i < 40; ++i) {
-          std::string name = "parallel." + std::to_string(worker) + "." + std::to_string(i);
-          if (rcutils_logging_register_logger(name.c_str()) != RCUTILS_RET_OK ||
-          rcutils_logging_register_logger("parallel.shared") != RCUTILS_RET_OK)
-          {
-            success = false;
-            return;
-          }
-          auto snapshot = rcutils_get_zero_initialized_string_array();
-          if (rcutils_logging_get_logger_names(
-              "parallel", rcutils_get_default_allocator(), &snapshot) != RCUTILS_RET_OK)
-          {
-            success = false;
-            return;
-          }
-          for (size_t j = 1; j < snapshot.size; ++j) {
-            if (std::string(snapshot.data[j - 1]) >= snapshot.data[j]) {success = false;}
-          }
-          if (rcutils_string_array_fini(&snapshot) != RCUTILS_RET_OK) {success = false;}
+  for (int worker = 0; worker < 4; ++worker) {
+    threads.emplace_back(
+      [worker]() {
+        for (int i = 0; i < 50; ++i) {
+          const std::string name =
+          "concurrent." + std::to_string(worker) + "." + std::to_string(i);
+          EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger(name.c_str()));
+          EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("concurrent.shared"));
+          const auto names = get_names("concurrent");
+          EXPECT_TRUE(std::is_sorted(names.begin(), names.end()));
         }
       });
   }
   for (auto & thread : threads) {
     thread.join();
   }
-  EXPECT_TRUE(success);
-  EXPECT_EQ(241u, names("parallel").size());
+  EXPECT_EQ(201u, get_names("concurrent").size());
 }

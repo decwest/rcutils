@@ -179,55 +179,67 @@ rcutils_ret_t rcutils_logging_shutdown(void);
 
 /// Register a logger name in the current process.
 /**
- * Registering a name does not change its severity level. Duplicate registrations
- * succeed without adding another entry. An empty name denotes the default logger
- * and is ignored. Names are copied and retained until rcutils_logging_shutdown(),
- * independently of logger object lifetimes and ROS contexts.
+ * Registration records that a logger with this name exists, so that
+ * rcutils_logging_get_logger_names() lists it.
+ * It does not change any severity level.
+ * Registering a name that is already registered succeeds and has no effect.
+ * The empty name denotes the default logger, which is always registered:
+ * it is accepted, but neither stored nor listed.
  *
- * Registration and enumeration are mutually thread-safe. The logging system is
- * initialized on first use, but concurrent initialization, shutdown, or other
- * logging configuration operations must be synchronized by the caller.
+ * The name is copied.
+ * A registration lasts for the lifetime of the process.
+ * It does not depend on logger objects or ROS contexts, and it survives
+ * rcutils_logging_shutdown() and later initializations.
+ * Registration does not initialize the logging system.
  *
+ * <hr>
  * Attribute          | Adherence
  * ------------------ | -------------
- * Allocates Memory   | Yes, for new names
- * Thread-Safe        | Yes, with registration and enumeration
+ * Allocates Memory   | Yes, for a new name
+ * Thread-Safe        | Yes
  * Uses Atomics       | No
  * Lock-Free          | No
  *
- * \param[in] name Null-terminated logger name; must not be NULL.
- * \return #RCUTILS_RET_OK on success, or an initialization/allocation error.
- * \return #RCUTILS_RET_INVALID_ARGUMENT if name is NULL.
+ * \param[in] name The null-terminated logger name.
+ * \return #RCUTILS_RET_OK if successful, or
+ * \return #RCUTILS_RET_INVALID_ARGUMENT if name is NULL, or
+ * \return #RCUTILS_RET_BAD_ALLOC if memory allocation fails, or
+ * \return #RCUTILS_RET_ERROR if an unspecified error occurs.
  */
 RCUTILS_PUBLIC
 RCUTILS_WARN_UNUSED
 rcutils_ret_t rcutils_logging_register_logger(const char * name);
 
-/// Get a snapshot of registered logger names in the current process.
+/// Get the logger names registered in the current process.
 /**
- * NULL selects all names. A nonempty base selects its exact match and descendants
- * separated by '.', e.g. "foo" selects "foo.bar" but not "foobar". This is a
- * logger-name hierarchy filter, not an association between loggers and ROS nodes.
- * Only registered names are returned; missing ancestors are not synthesized.
- * Merely configuring a logger level or emitting a log does not register a name.
+ * If base_logger_name is NULL, all registered names are returned.
+ * Otherwise, base_logger_name and its descendants are returned:
+ * "foo" selects "foo" and "foo.bar", but not "foobar".
+ * This selects by name only; it does not tell which ROS node a logger belongs to.
+ * Only registered names are returned.
+ * An ancestor that was never registered is not added, and neither setting the
+ * severity level of a name nor logging with it registers the name.
  *
- * Results are unique and lexicographically sorted. The output must be zero
- * initialized. Its strings are independent copies allocated with allocator;
- * release them with rcutils_string_array_fini(). On failure the output is unchanged.
- * Thread-safety and initialization follow rcutils_logging_register_logger().
+ * The returned names are unique and sorted in lexicographical order.
+ * They are copies allocated with allocator; release them with
+ * rcutils_string_array_fini().
+ * logger_names must be zero initialized, and it is left unchanged on failure.
  *
+ * <hr>
  * Attribute          | Adherence
  * ------------------ | -------------
  * Allocates Memory   | Yes
- * Thread-Safe        | Yes, with registration and enumeration
+ * Thread-Safe        | Yes
  * Uses Atomics       | No
  * Lock-Free          | No
  *
- * \param[in] base_logger_name NULL or a nonempty logger name.
- * \param[in] allocator Allocator for the returned array and strings.
- * \param[out] logger_names Zero-initialized output array.
- * \return #RCUTILS_RET_OK on success, or an initialization/allocation error.
- * \return #RCUTILS_RET_INVALID_ARGUMENT for invalid arguments.
+ * \param[in] base_logger_name NULL, or the nonempty name whose hierarchy to return.
+ * \param[in] allocator The allocator for the returned array and its strings.
+ * \param[out] logger_names The zero-initialized string array to return the names in.
+ * \return #RCUTILS_RET_OK if successful, or
+ * \return #RCUTILS_RET_INVALID_ARGUMENT for invalid arguments, or
+ * \return #RCUTILS_RET_BAD_ALLOC if memory allocation fails, or
+ * \return #RCUTILS_RET_ERROR if an unspecified error occurs.
  */
 RCUTILS_PUBLIC
 RCUTILS_WARN_UNUSED
