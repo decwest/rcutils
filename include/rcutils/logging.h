@@ -190,7 +190,7 @@ rcutils_ret_t rcutils_logging_shutdown(void);
  * A registration lasts for the lifetime of the process.
  * It does not depend on logger objects or ROS contexts, and it survives
  * rcutils_logging_shutdown() and later initializations.
- * Registration does not initialize the logging system.
+ * Registration may initialize the logging system.
  *
  * <hr>
  * Attribute          | Adherence

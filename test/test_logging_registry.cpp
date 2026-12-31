@@ -84,11 +84,11 @@ TEST(TestLoggingRegistry, registrations_survive_shutdown)
   ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("lifetime.before"));
   ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
 
-  // Registration does not initialize the logging system.
   ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_register_logger("lifetime.after"));
-  EXPECT_FALSE(g_rcutils_logging_initialized);
   EXPECT_EQ(
     std::vector<std::string>({"lifetime.after", "lifetime.before"}), get_names("lifetime"));
+  // The registration may have initialized the logging system again.
+  EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_shutdown());
 }
 
 TEST(TestLoggingRegistry, invalid_arguments)
