@@ -1023,7 +1023,8 @@ static rcutils_ret_t copy_registered_names_locked(
     return ret;
   }
   // The hash map has no order, so the names are sorted here.
-  return rcutils_string_array_sort(names);
+  return rcutils_qsort(
+    names->data, names->size, sizeof(char *), rcutils_string_array_sort_compare);
 }
 
 rcutils_ret_t rcutils_logging_get_logger_names(
